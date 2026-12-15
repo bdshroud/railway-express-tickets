@@ -1,0 +1,1299 @@
+openapi: 3.0.3
+info:
+  title: Railway Ticket Booking API
+  version: 1.0.0
+  description: |
+    Version 1 HTTP contract for the separate TypeScript backend deployed on Vercel.
+
+    Authentication endpoints are owned by Better Auth at its configured base path
+    (default `/api/auth/*`) and are intentionally not defined here. Role evaluation,
+    capacity decisions, and payment outcomes are server-owned.
+
+    Seat holds, reservations, cancellation, refunds, seat selection, and journey
+    segments do not exist in MVP and have no operations in this document.
+
+    The v1 contract is framework-agnostic; no backend web framework is selected.
+  contact:
+    name: Railway Ticket Booking System
+servers:
+  - url: /api/v1
+    description: Version 1 API on the Vercel server project
+tags:
+  - name: Catalog
+    description: Public train search and detail (catalog module)
+  - name: Availability
+    description: Advisory availability reads (availability module)
+  - name: Bookings
+    description: Booking submission and history (booking and payment modules)
+  - name: TrainManagement
+    description: Staff train creation and updates (catalog module)
+  - name: Admin
+    description: Admin user and role management (identity and admin modules)
+  - name: ProviderNotifications
+    description: Verified SSLCommerz IPN and callback endpoints (payment module)
+
+security:
+  - sessionCookie: []
+
+paths:
+  /trains:
+    get:
+      tags: [Catalog]
+      operationId: searchTrains
+      summary: Search trains by origin, destination, and departure date
+      description: |
+        Returns matching trains with advisory remaining seats. Departure-date
+        matching semantics are deferred under AMB-004; no reservation is created.
+      security: []
+      x-module: catalog
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/DepartureDate'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/SortTrains'
+      responses:
+        '200':
+          description: Paginated train summaries
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedTrainResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [TrainManagement]
+      operationId: createTrain
+      summary: Create a train (Operator or Admin)
+      description: |
+        Capacity is fixed at 100 by the server. Supplying `capacity` is rejected
+        with `403 CAPACITY_CHANGE_FORBIDDEN`. No role may change capacity.
+      x-module: catalog
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTrainRequest'
+      responses:
+        '201':
+          description: Train created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /trains/{trainId}:
+    get:
+      tags: [Catalog]
+      operationId: getTrain
+      summary: Read a single train catalog projection
+      security: []
+      x-module: catalog
+      parameters:
+        - $ref: '#/components/parameters/TrainId'
+      responses:
+        '200':
+          description: Train detail
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      tags: [TrainManagement]
+      operationId: updateTrain
+      summary: Update train schedule fields and fare (Operator or Admin)
+      description: |
+        Only `name`, `number`, `origin`, `destination`, `departureTime`,
+        `arrivalTime`, and `fare` may be changed. Supplying `capacity` or
+        `confirmedCount` is rejected with `403 CAPACITY_CHANGE_FORBIDDEN`.
+      x-module: catalog
+      parameters:
+        - $ref: '#/components/parameters/TrainId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTrainRequest'
+      responses:
+        '200':
+          description: Train updated
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /trains/{trainId}/availability:
+    get:
+      tags: [Availability]
+      operationId: getTrainAvailability
+      summary: Read current advisory availability for one train
+      description: |
+        Availability is derived from `capacity - confirmedCount` and is advisory
+        until payment succeeds. This operation never mutates capacity and never
+        creates a hold or reservation.
+      security: []
+      x-module: availability
+      parameters:
+        - $ref: '#/components/parameters/TrainId'
+      responses:
+        '200':
+          description: Advisory availability snapshot
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Availability'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /bookings:
+    post:
+      tags: [Bookings]
+      operationId: createBooking
+      summary: Create a pending booking and start SSLCommerz checkout
+      description: |
+        Creates a `PENDING_PAYMENT` booking and returns a hosted-checkout URL.
+        No seat is held, no capacity is decremented, no booking reference is
+        assigned, and no payment record is created at this step.
+
+        Replaying the same `Idempotency-Key` with the same body returns the
+        original response with `Idempotency-Replayed: true`. Reusing the key
+        with a different body returns `409 IDEMPOTENCY_KEY_REUSE`. This is
+        technical request idempotency; cross-submission deduplication is
+        deferred under AMB-008.
+      x-module: booking
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingRequest'
+      responses:
+        '201':
+          description: Booking created and checkout started
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingSubmissionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags: [Bookings]
+      operationId: listBookings
+      summary: List bookings (own for Passenger, all for Operator and Admin)
+      description: |
+        Passenger results are always scoped to the session user id. Staff results
+        are unscoped. Ownership is never derived from a client-supplied user id
+        for Passenger callers.
+      x-module: booking
+      parameters:
+        - $ref: '#/components/parameters/BookingStatusFilter'
+        - $ref: '#/components/parameters/TrainIdFilter'
+        - $ref: '#/components/parameters/FromDate'
+        - $ref: '#/components/parameters/ToDate'
+        - $ref: '#/components/parameters/UserIdFilter'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/SortBookings'
+      responses:
+        '200':
+          description: Paginated bookings
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedBookingResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /bookings/{bookingId}:
+    get:
+      tags: [Bookings]
+      operationId: getBooking
+      summary: Read one booking
+      description: |
+        Passengers may read only their own bookings. A request for another user's
+        booking returns `404` so no restricted record's existence is exposed.
+        A `PAID_UNCONFIRMED` booking includes the exact approved refund message.
+      x-module: booking
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      responses:
+        '200':
+          description: Booking detail
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /payments/sslcommerz/ipn:
+    post:
+      tags: [ProviderNotifications]
+      operationId: receiveSslcommerzIpn
+      summary: Receive a verified SSLCommerz server-to-server IPN
+      description: |
+        Provider-facing endpoint. No user session is used. The provider hash is
+        verified before any database write. Only provider-reported success has a
+        defined effect; other verified statuses are acknowledged with
+        `outcome: NO_OP` and logged. Duplicate transaction ids return
+        `duplicate: true` with no repeated write, email, or refund notice.
+
+        Exact SSLCommerz field names are provider-defined; the schema below is
+        illustrative of the fields the server consumes after verification.
+      security: []
+      x-module: payment
+      x-provider-authentication: Verified SSLCommerz hash fields in the request body
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SslcommerzNotification'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SslcommerzNotification'
+      responses:
+        '200':
+          description: Notification accepted, including verified anomalies
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderNotificationResponse'
+        '401':
+          $ref: '#/components/responses/ProviderVerificationFailed'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /payments/sslcommerz/callback:
+    post:
+      tags: [ProviderNotifications]
+      operationId: receiveSslcommerzCallback
+      summary: Receive a verified SSLCommerz browser-return callback
+      description: |
+        Uses the same verified, idempotent payment-success operation as the IPN,
+        so either notification may be processed first. The response includes a
+        client-side result path for the web application to navigate to.
+      security: []
+      x-module: payment
+      x-provider-authentication: Verified SSLCommerz hash fields in the request body
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SslcommerzNotification'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SslcommerzNotification'
+      responses:
+        '200':
+          description: Callback accepted, including verified anomalies
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderCallbackResponse'
+        '401':
+          $ref: '#/components/responses/ProviderVerificationFailed'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /payments:
+    get:
+      tags: [Admin]
+      operationId: listPayments
+      summary: List payment records (Admin only)
+      description: |
+        Returns the recorded payment transactions. Payment information is
+        Admin-only; Operators and Passengers receive `403 FORBIDDEN`.
+      x-module: payment
+      responses:
+        '200':
+          description: Payment records
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /payments/init:
+    post:
+      tags: [Bookings]
+      operationId: initPayment
+      summary: Start an SSLCommerz checkout for a booking
+      description: |
+        Requires an authenticated session. A Passenger may start a checkout only
+        for their own booking and receives `404 NOT_FOUND` for any other booking,
+        so ownership is never exposed. Operators and Admins may start a checkout
+        for any booking. Only a `PENDING_PAYMENT` booking is payable; a terminal
+        booking returns `409 BOOKING_NOT_PAYABLE`. The amount is always derived
+        server-side from the train fare and the booking quantity.
+      x-module: payment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bookingId]
+              additionalProperties: false
+              properties:
+                bookingId:
+                  type: string
+                  pattern: '^[a-fA-F0-9]{24}$'
+      responses:
+        '200':
+          description: Gateway URL the client redirects the passenger to
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, url]
+                properties:
+                  success:
+                    type: boolean
+                    enum: [true]
+                  url:
+                    type: string
+                    format: uri
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+        '503':
+          description: Payment provider is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/users:
+    post:
+      tags: [Admin]
+      operationId: createAdminUser
+      summary: Create a user (Admin only)
+      description: |
+        Server-only path through Better Auth. `role` is accepted here because the
+        caller is an authenticated Admin; it is never accepted on public
+        registration or profile updates. Initial Admin provisioning is an
+        operational concern (AMB-009), not an endpoint.
+      x-module: identity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAdminUserRequest'
+      responses:
+        '201':
+          description: User created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminUserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/users/{userId}/role:
+    patch:
+      tags: [Admin]
+      operationId: changeUserRole
+      summary: Change a user's role (Admin only)
+      x-module: admin
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeRoleRequest'
+      responses:
+        '200':
+          description: Role changed
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminUserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: better-auth.session_token
+      description: |
+        Better Auth session cookie. The configured cookie name may differ; the
+        server validates the session on every request. Roles are read from the
+        persisted user record and are never trusted from client claims.
+
+  headers:
+    XRequestId:
+      description: Correlation id echoed in error bodies as `error.requestId`.
+      schema:
+        type: string
+      required: true
+    IdempotencyReplayed:
+      description: Present and set to `true` when a replayed key returned the original response.
+      schema:
+        type: boolean
+      required: false
+
+  parameters:
+    TrainId:
+      name: trainId
+      in: path
+      required: true
+      description: Application ObjectId hex string.
+      schema:
+        type: string
+        pattern: '^[a-fA-F0-9]{24}$'
+      example: 691f1c2a4f8e5b0012345678
+    BookingId:
+      name: bookingId
+      in: path
+      required: true
+      description: Application ObjectId hex string.
+      schema:
+        type: string
+        pattern: '^[a-fA-F0-9]{24}$'
+      example: 691f1d10bf77a2001a4b0001
+    UserId:
+      name: userId
+      in: path
+      required: true
+      description: Better Auth user id (opaque string).
+      schema:
+        type: string
+        minLength: 1
+      example: usr_01J8ZQ3M4K
+    Origin:
+      name: origin
+      in: query
+      required: true
+      description: Origin station reference. Exact format is deferred under AMB-012.
+      schema:
+        type: string
+        minLength: 1
+      example: Dhaka
+    Destination:
+      name: destination
+      in: query
+      required: true
+      description: Destination station reference. Exact format is deferred under AMB-012.
+      schema:
+        type: string
+        minLength: 1
+      example: Chattogram
+    DepartureDate:
+      name: departureDate
+      in: query
+      required: true
+      description: Departure date interpreted in Asia/Dhaka. Matching semantics are deferred under AMB-004.
+      schema:
+        type: string
+        format: date
+      example: '2026-12-05'
+    Page:
+      name: page
+      in: query
+      required: false
+      description: 1-based page number.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: pageSize
+      in: query
+      required: false
+      description: Number of items per page.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    SortTrains:
+      name: sort
+      in: query
+      required: false
+      description: 'Provisional allowlist: departureTime:asc, fare:asc, createdAt:desc. Final semantics deferred under AMB-004.'
+      schema:
+        type: string
+        enum: ['departureTime:asc', 'departureTime:desc', 'fare:asc', 'fare:desc', 'createdAt:desc']
+        default: 'departureTime:asc'
+    SortBookings:
+      name: sort
+      in: query
+      required: false
+      description: 'Stable allowlist for v1.'
+      schema:
+        type: string
+        enum: ['createdAt:desc', 'createdAt:asc', 'confirmedAt:desc']
+        default: 'createdAt:desc'
+    BookingStatusFilter:
+      name: status
+      in: query
+      required: false
+      schema:
+        $ref: '#/components/schemas/BookingStatus'
+    TrainIdFilter:
+      name: trainId
+      in: query
+      required: false
+      schema:
+        type: string
+        pattern: '^[a-fA-F0-9]{24}$'
+    FromDate:
+      name: fromDate
+      in: query
+      required: false
+      description: Inclusive lower bound on booking `createdAt`, interpreted in Asia/Dhaka.
+      schema:
+        type: string
+        format: date
+    ToDate:
+      name: toDate
+      in: query
+      required: false
+      description: Inclusive upper bound on booking `createdAt`, interpreted in Asia/Dhaka.
+      schema:
+        type: string
+        format: date
+    UserIdFilter:
+      name: userId
+      in: query
+      required: false
+      description: Staff-only filter. Passenger callers cannot use this parameter.
+      schema:
+        type: string
+        minLength: 1
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated UUIDv4 used as the technical booking-submission idempotency key.
+      schema:
+        type: string
+        format: uuid
+      example: 3f2504e0-4f89-41d3-9a0c-0305e82c3301
+
+  responses:
+    BadRequest:
+      description: Invalid request syntax, identifiers, or parameters
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      examples:
+        validation:
+          value:
+            error:
+              code: VALIDATION_ERROR
+              message: Request validation failed.
+              requestId: req_01J8ZS4K2M
+              issues:
+                - path: passengerNames
+                  code: COUNT_MISMATCH
+                  message: Passenger name count must equal ticket quantity.
+    Unauthorized:
+      description: Missing, expired, or invalid session
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ProviderVerificationFailed:
+      description: Provider hash verification failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Authenticated role lacks the capability
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      examples:
+        capacity:
+          value:
+            error:
+              code: CAPACITY_CHANGE_FORBIDDEN
+              message: Train capacity is fixed at 100 and cannot be changed.
+              requestId: req_01J8ZS4K2N
+    NotFound:
+      description: Resource absent, or passenger requesting another user's booking
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Idempotency reuse, availability conflict, or terminal-state conflict
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      examples:
+        idempotency:
+          value:
+            error:
+              code: IDEMPOTENCY_KEY_REUSE
+              message: Idempotency key was already used with a different payload.
+              requestId: req_01J8ZS4K2P
+        availability:
+          value:
+            error:
+              code: QUANTITY_EXCEEDS_AVAILABILITY
+              message: Requested quantity exceeds currently displayed remaining seats.
+              requestId: req_01J8ZS4K2Q
+              issues:
+                - path: quantity
+                  code: EXCEEDS_AVAILABILITY
+                  message: Quantity must be between 1 and remaining seats.
+    UnsupportedMediaType:
+      description: Unsupported request content type
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    UpstreamUnavailable:
+      description: SSLCommerz checkout initiation failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: Unexpected failure; details are logged, not echoed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Money:
+      type: object
+      description: Amount in BDT minor units (paisa). Display formatting is deferred under AMB-012.
+      required: [amountMinor, currency]
+      additionalProperties: false
+      properties:
+        amountMinor:
+          type: integer
+          format: int64
+          minimum: 0
+          example: 170000
+        currency:
+          type: string
+          enum: [BDT]
+    BookingStatus:
+      type: string
+      enum: [PENDING_PAYMENT, CONFIRMED, PAID_UNCONFIRMED]
+      description: MVP booking lifecycle states. No cancellation or refund state exists.
+    ErrorIssue:
+      type: object
+      required: [path, code, message]
+      properties:
+        path:
+          type: string
+          example: passengerNames
+        code:
+          type: string
+          example: COUNT_MISMATCH
+        message:
+          type: string
+          example: Passenger name count must equal ticket quantity.
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, requestId]
+          properties:
+            code:
+              type: string
+              enum:
+                - INVALID_REQUEST
+                - VALIDATION_ERROR
+                - UNAUTHENTICATED
+                - PROVIDER_VERIFICATION_FAILED
+                - FORBIDDEN
+                - CAPACITY_CHANGE_FORBIDDEN
+                - NOT_FOUND
+                - METHOD_NOT_ALLOWED
+                - IDEMPOTENCY_KEY_REUSE
+                - QUANTITY_EXCEEDS_AVAILABILITY
+                - BOOKING_NOT_PENDING
+                - CHECKOUT_ALREADY_STARTED
+                - UNSUPPORTED_MEDIA_TYPE
+                - UPSTREAM_UNAVAILABLE
+                - INTERNAL_ERROR
+            message:
+              type: string
+            requestId:
+              type: string
+            issues:
+              type: array
+              items:
+                $ref: '#/components/schemas/ErrorIssue'
+            details:
+              type: object
+              additionalProperties: true
+    Pagination:
+      type: object
+      required: [page, pageSize, totalItems, totalPages, hasNext]
+      properties:
+        page:
+          type: integer
+          minimum: 1
+        pageSize:
+          type: integer
+          minimum: 1
+          maximum: 100
+        totalItems:
+          type: integer
+          minimum: 0
+        totalPages:
+          type: integer
+          minimum: 0
+        hasNext:
+          type: boolean
+    TrainBase:
+      type: object
+      required: [id, name, number, origin, destination, departureTime, arrivalTime, fare, capacity, remainingSeats]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-fA-F0-9]{24}$'
+        name:
+          type: string
+        number:
+          type: string
+        origin:
+          type: string
+        destination:
+          type: string
+        departureTime:
+          type: string
+          description: Local time in Asia/Dhaka.
+          example: '08:30'
+        arrivalTime:
+          type: string
+          description: Local time in Asia/Dhaka.
+          example: '17:45'
+        fare:
+          $ref: '#/components/schemas/Money'
+        capacity:
+          type: integer
+          enum: [100]
+          description: Fixed capacity; immutable for all roles.
+        remainingSeats:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Advisory value derived from capacity minus confirmed count.
+    TrainSummary:
+      allOf:
+        - $ref: '#/components/schemas/TrainBase'
+        - type: object
+          properties:
+            advisory:
+              type: boolean
+              enum: [true]
+              description: Remaining seats are advisory until payment succeeds.
+    TrainDetail:
+      allOf:
+        - $ref: '#/components/schemas/TrainBase'
+        - type: object
+          required: [createdAt, updatedAt]
+          properties:
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
+            advisory:
+              type: boolean
+              enum: [true]
+    Availability:
+      type: object
+      required: [trainId, capacity, remainingSeats, advisory, note]
+      properties:
+        trainId:
+          type: string
+          pattern: '^[a-fA-F0-9]{24}$'
+        capacity:
+          type: integer
+          enum: [100]
+        remainingSeats:
+          type: integer
+          minimum: 0
+          maximum: 100
+        advisory:
+          type: boolean
+          enum: [true]
+        note:
+          type: string
+          enum: ['Availability is advisory until payment succeeds.']
+    Ticket:
+      type: object
+      description: One named ticket. No seat, coach, class, or ticket number exists in MVP.
+      required: [passengerName]
+      additionalProperties: false
+      properties:
+        passengerName:
+          type: string
+          minLength: 1
+    RefundNotice:
+      type: object
+      required: [code, message]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          enum: [REFUND_48H]
+        message:
+          type: string
+          enum:
+            - 'Ticket is not available anymore. Your money will be refunded in 48 hours.'
+          description: Exact approved message generated server-side; not stored as database text.
+    Booking:
+      type: object
+      required: [id, userId, trainId, status, quantity, tickets, createdAt]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-fA-F0-9]{24}$'
+        userId:
+          type: string
+          description: Owner supplied by the server from the validated session.
+        trainId:
+          type: string
+          pattern: '^[a-fA-F0-9]{24}$'
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 100
+        tickets:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/Ticket'
+        bookingReference:
+          type: string
+          nullable: true
+          description: Present only when status is CONFIRMED. Format deferred under AMB-007.
+        totalPaid:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: Present after payment success, including paid-but-unconfirmed bookings.
+        refundNotice:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/RefundNotice'
+          description: Present only when status is PAID_UNCONFIRMED.
+        confirmedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    CreateBookingRequest:
+      type: object
+      required: [trainId, quantity, passengerNames]
+      additionalProperties: false
+      properties:
+        trainId:
+          type: string
+          pattern: '^[a-fA-F0-9]{24}$'
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 100
+        passengerNames:
+          type: array
+          minItems: 1
+          maxItems: 100
+          description: Must contain exactly `quantity` non-empty names.
+          items:
+            type: string
+            minLength: 1
+    Checkout:
+      type: object
+      required: [provider, providerTransactionId, redirectUrl, amount]
+      additionalProperties: false
+      properties:
+        provider:
+          type: string
+          enum: [SSLCOMMERZ]
+        providerTransactionId:
+          type: string
+          minLength: 1
+          description: Server-derived opaque `tran_id`; also the correlation and idempotency key.
+        redirectUrl:
+          type: string
+          format: uri
+        amount:
+          $ref: '#/components/schemas/Money'
+    BookingSubmissionResponse:
+      type: object
+      required: [booking, checkout]
+      additionalProperties: false
+      properties:
+        booking:
+          $ref: '#/components/schemas/Booking'
+        checkout:
+          $ref: '#/components/schemas/Checkout'
+    PaginatedTrainResponse:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/TrainSummary'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+    PaginatedBookingResponse:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Booking'
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+    CreateTrainRequest:
+      type: object
+      required: [name, number, origin, destination, departureTime, arrivalTime, fare]
+      additionalProperties: false
+      description: '`capacity` is not accepted; the server fixes it at 100.'
+      properties:
+        name:
+          type: string
+          minLength: 1
+        number:
+          type: string
+          minLength: 1
+        origin:
+          type: string
+          minLength: 1
+        destination:
+          type: string
+          minLength: 1
+        departureTime:
+          type: string
+          example: '08:30'
+        arrivalTime:
+          type: string
+          example: '17:45'
+        fare:
+          $ref: '#/components/schemas/Money'
+        capacity:
+          type: integer
+          enum: [100]
+          readOnly: true
+          description: Server-owned and immutable. Supplying it in a request returns 403 CAPACITY_CHANGE_FORBIDDEN.
+        confirmedCount:
+          type: integer
+          minimum: 0
+          maximum: 100
+          readOnly: true
+          description: Server-owned counter. Supplying it in a request returns 403 CAPACITY_CHANGE_FORBIDDEN.
+    UpdateTrainRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      description: Only schedule fields and fare are mutable; capacity and confirmed count are rejected.
+      properties:
+        name:
+          type: string
+          minLength: 1
+        number:
+          type: string
+          minLength: 1
+        origin:
+          type: string
+          minLength: 1
+        destination:
+          type: string
+          minLength: 1
+        departureTime:
+          type: string
+        arrivalTime:
+          type: string
+        fare:
+          $ref: '#/components/schemas/Money'
+        capacity:
+          type: integer
+          enum: [100]
+          readOnly: true
+          description: Server-owned and immutable. Supplying it in a request returns 403 CAPACITY_CHANGE_FORBIDDEN.
+        confirmedCount:
+          type: integer
+          minimum: 0
+          maximum: 100
+          readOnly: true
+          description: Server-owned counter. Supplying it in a request returns 403 CAPACITY_CHANGE_FORBIDDEN.
+    CreateAdminUserRequest:
+      type: object
+      required: [name, email, password, role]
+      additionalProperties: false
+      description: Role is accepted only because the caller is an authenticated Admin.
+      properties:
+        name:
+          type: string
+          minLength: 1
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+          minLength: 1
+        role:
+          $ref: '#/components/schemas/Role'
+    ChangeRoleRequest:
+      type: object
+      required: [role]
+      additionalProperties: false
+      properties:
+        role:
+          $ref: '#/components/schemas/Role'
+    Role:
+      type: string
+      enum: [PASSENGER, OPERATOR, ADMIN]
+    AdminUserResponse:
+      type: object
+      required: [id, name, email, role]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          $ref: '#/components/schemas/Role'
+    SslcommerzNotification:
+      type: object
+      description: |
+        Illustrative provider fields consumed after hash verification. Exact field
+        names and status values are provider-defined; status mapping is deferred
+        under AMB-002. Additional provider fields are permitted.
+      required: [tran_id]
+      additionalProperties: true
+      properties:
+        tran_id:
+          type: string
+          minLength: 1
+          description: Correlates to `bookings.providerTransactionId`.
+        val_id:
+          type: string
+          nullable: true
+        status:
+          type: string
+          description: Provider-reported status; only success has a defined effect in MVP.
+        amount:
+          type: string
+          description: Provider-reported amount as a string, converted server-side to minor units.
+        currency:
+          type: string
+          example: BDT
+        hash:
+          type: string
+          description: Provider verification hash.
+        verify_key:
+          type: string
+          description: Provider verification key field used by SSLCommerz validation.
+    ProviderNotificationResponse:
+      type: object
+      required: [received, duplicate, outcome]
+      additionalProperties: false
+      properties:
+        received:
+          type: boolean
+        duplicate:
+          type: boolean
+          description: True when the transaction id had already been processed.
+        outcome:
+          type: string
+          enum: [CONFIRMED, PAID_UNCONFIRMED, NO_OP]
+    ProviderCallbackResponse:
+      allOf:
+        - $ref: '#/components/schemas/ProviderNotificationResponse'
+        - type: object
+          required: [clientResultPath]
+          properties:
+            clientResultPath:
+              type: string
+              description: Client-side path for displaying the booking result.
+              example: /bookings/691f1d10bf77a2001a4b0001

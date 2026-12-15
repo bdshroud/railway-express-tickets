@@ -1,0 +1,10 @@
+node_modules
+.DS_Store
+
+# Environment files (keep example files committed)
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+api/dist
